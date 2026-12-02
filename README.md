@@ -200,6 +200,13 @@ The MCP `figma_exec` tool applies the same check.
 
 ---
 
+## View-only access
+
+Figma does not run plugins in a file you can only view (except in Dev Mode, which needs a paid
+Dev or Full seat). On a free account, use **Duplicate to drafts** and run the plugin on the copy,
+where you are the owner. The copy does not follow the original, and edits do not flow back.
+Details in [docs/INSTALAR.md](docs/INSTALAR.md).
+
 ## How it works
 
 ```

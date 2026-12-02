@@ -4,17 +4,41 @@
 // Zero dependencies on purpose: node bridge.mjs and it runs.
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { PID_FILE, ensureDirs } from './paths.mjs';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const HTTP_PORT = Number(process.env.FIGBRIDGE_PORT || 8787);
 const WS_PORTS = [9223, 9224, 9225, 9226, 9227, 9228, 9229, 9230, 9231, 9232];
 const EXEC_TIMEOUT = Number(process.env.FIGBRIDGE_EXEC_TIMEOUT || 280000);
 
-let sock = null;
+// Every open plugin window is a connection. The most recent one is the active one;
+// when it goes away we fall back to the previous one instead of losing the link.
+let conns = [];          // [{ s, file, at }]
+let sock = null;         // active socket (conns[conns.length - 1].s)
 let wsPort = null;
 let nextId = 1;
 let lastConnect = null;
 const pending = new Map();
+
+function active() {
+  const c = conns[conns.length - 1];
+  sock = c ? c.s : null;
+  return c || null;
+}
+
+// Drop one socket. Only touches the active link if THIS socket was the active one,
+// so a stale window closing never disconnects the live one.
+function drop(s, why) {
+  const before = conns.length;
+  conns = conns.filter((c) => c.s !== s);
+  if (conns.length === before) return;
+  for (const [id, p] of pending) {
+    if (p.s === s) { pending.delete(id); clearTimeout(p.t); p.res({ error: 'plugin window closed while running' }); }
+  }
+  const c = active();
+  log('plugin ' + why + (c ? ' — active: ' + (c.file || 'unknown file') : ' — no plugin connected'));
+}
 
 function log(...a) {
   console.log(new Date().toISOString().slice(11, 19), ...a);
@@ -65,7 +89,7 @@ function attach(s) {
       }
       buf = buf.subarray(off + len);
 
-      if (op === 0x8) { try { s.end(); } catch { /* ignore */ } sock = null; log('plugin disconnected'); return; }
+      if (op === 0x8) { try { s.end(); } catch { /* ignore */ } drop(s, 'disconnected'); return; }
       if (op === 0x9) { sendPong(s, payload); continue; }
       if (op === 0xa) continue;
       if (op === 0x0) frags.push(payload);
@@ -76,6 +100,11 @@ function attach(s) {
       if (fragOp !== 0x1) continue;
       let m;
       try { m = JSON.parse(full); } catch { continue; }
+      if (m && m.type === 'FILE_INFO' && m.data) {
+        const c = conns.find((x) => x.s === s);
+        if (c) { c.file = m.data.fileName || null; c.fileKey = m.data.fileKey || null; log('plugin is in: ' + c.file); }
+        continue;
+      }
       if (m && m.id && pending.has(m.id)) {
         const p = pending.get(m.id);
         pending.delete(m.id);
@@ -84,8 +113,8 @@ function attach(s) {
       }
     }
   });
-  s.on('error', () => { sock = null; });
-  s.on('close', () => { sock = null; log('socket closed'); });
+  s.on('error', () => drop(s, 'socket error'));
+  s.on('close', () => drop(s, 'socket closed'));
 }
 
 const wsServer = http
@@ -97,13 +126,14 @@ const wsServer = http
       'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' +
         accept + '\r\n\r\n'
     );
-    sock = s;
+    conns.push({ s, file: null, fileKey: null, at: Date.now() });
+    active();
     lastConnect = new Date().toISOString();
-    log('plugin connected');
+    log('plugin connected (' + conns.length + ' open)');
     attach(s);
     sendFrame(s, JSON.stringify({
       type: 'SERVER_HELLO',
-      data: { port: wsPort, pid: process.pid, serverVersion: 'figbridge-1.0' }
+      data: { port: wsPort, pid: process.pid, serverVersion: 'figbridge-1.0.1' }
     }));
   });
 
@@ -125,7 +155,7 @@ function exec(code, timeoutMs) {
     if (!sock) return resolve({ error: 'plugin not connected' });
     const id = 'fb-' + nextId++;
     const t = setTimeout(() => { pending.delete(id); resolve({ error: 'timeout' }); }, timeoutMs + 5000);
-    pending.set(id, { res: resolve, t });
+    pending.set(id, { res: resolve, t, s: sock });
     sendFrame(sock, JSON.stringify({ id, method: 'EXECUTE_CODE', params: { code, timeout: timeoutMs } }));
   });
 }
@@ -136,11 +166,13 @@ const api = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({
       connected: !!sock,
+      file: (active() || {}).file || null,
+      files: conns.map((c) => c.file || 'unknown file'),
       wsPort,
       httpPort: HTTP_PORT,
       pid: process.pid,
       lastConnect,
-      version: 'figbridge-1.0'
+      version: 'figbridge-1.0.1'
     }));
   }
   if (url === '/exec' && req.method === 'POST') {
@@ -167,4 +199,14 @@ api.on('error', (e) => {
   process.exit(1);
 });
 
-api.listen(HTTP_PORT, '127.0.0.1', () => log('http api ready on ' + HTTP_PORT));
+api.listen(HTTP_PORT, '127.0.0.1', () => {
+  log('http api ready on ' + HTTP_PORT);
+  // Write our own pid, so `fb down` finds us even when autostart (not `fb up`) launched us.
+  try { ensureDirs(); fs.writeFileSync(PID_FILE, String(process.pid)); } catch { /* not fatal */ }
+});
+
+function cleanup() {
+  try { if (fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
+}
+process.on('exit', cleanup);
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => process.exit(0));

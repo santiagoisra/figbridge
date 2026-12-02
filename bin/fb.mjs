@@ -10,7 +10,7 @@ import { loadConfig, saveProjectConfig, resolveNodeId, DEFAULTS } from '../src/c
 import * as bridge from '../src/client.mjs';
 import { installAutostart, removeAutostart, autostartStatus } from '../src/autostart.mjs';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const argv = process.argv.slice(2);
 const cmd = (argv.shift() || 'help').toLowerCase();
 
@@ -54,20 +54,27 @@ async function cmdStatus() {
   const pid = bridge.daemonRunning();
   if (!s.ok && !pid) return console.log('bridge: stopped   (run `fb up`)');
   console.log('bridge:  running on http ' + (s.httpPort || 8787) + ' / ws ' + (s.wsPort || '?') + '  pid ' + (s.pid || pid || '?'));
-  console.log('plugin:  ' + (s.connected ? 'connected' : 'NOT connected — open Figma and launch Figma Desktop Bridge'));
+  console.log('plugin:  ' + (s.connected ? 'connected' + (s.file ? ' — ' + s.file : '') : 'NOT connected — open Figma and launch Figma Desktop Bridge'));
+  if (s.files && s.files.length > 1) console.log('         open in ' + s.files.length + ' files; commands go to the last one: ' + s.files.join(' | '));
   console.log('autostart: ' + (autostartStatus() ? 'on' : 'off'));
   if (!s.connected) process.exitCode = 1;
 }
 
 async function cmdUp() {
-  if (bridge.daemonRunning()) console.log('bridge already running');
-  else console.log('bridge started, pid ' + bridge.startDaemon());
+  const pid = await bridge.findDaemon();
+  if (pid) console.log('bridge already running, pid ' + pid);
+  else {
+    const how = bridge.startDaemon();
+    const up = await bridge.waitUp();
+    console.log(!up.ok ? 'bridge did not start — see `fb log`'
+      : 'bridge started, pid ' + up.pid + (how === 'launchd' ? ' (LaunchAgent)' : ''));
+  }
   const s = await bridge.ensureLive({ tries: 2 });
-  console.log('plugin: ' + (s.connected ? 'connected' : 'not connected yet — launch the plugin in Figma'));
+  console.log('plugin: ' + (s.connected ? 'connected' + (s.file ? ' — ' + s.file : '') : 'not connected yet — launch the plugin in Figma'));
 }
 
-function cmdDown() {
-  const pid = bridge.stopDaemon();
+async function cmdDown() {
+  const pid = await bridge.stopDaemon();
   console.log(pid ? 'bridge stopped (pid ' + pid + ')' : 'bridge was not running');
 }
 
@@ -362,8 +369,8 @@ switch (cmd) {
   case 'start': case 'arranque': await cmdStart(cfg); break;
   case 'status': case 'live': case 'vivo': await cmdStatus(); break;
   case 'up': await cmdUp(); break;
-  case 'down': case 'stop': cmdDown(); break;
-  case 'restart': cmdDown(); await cmdUp(); break;
+  case 'down': case 'stop': await cmdDown(); break;
+  case 'restart': await cmdDown(); await cmdUp(); break;
   case 'autostart':
     if (argv[0] === 'off') console.log(removeAutostart() ? 'autostart off' : 'autostart was not set');
     else console.log('autostart on — ' + installAutostart());

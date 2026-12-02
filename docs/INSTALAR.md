@@ -87,3 +87,21 @@ con el mismo puente.
 | El plugin no está en el menú | `fb plugin` y volvé a importar el `manifest.json` |
 | El puente no levanta | `fb doctor` y después `fb log` |
 | Nada responde | `fb restart` |
+| El plugin está abierto en dos archivos | Los comandos van al último donde lo abriste; `fb status` muestra cuál es. Si cerrás uno, sigue el otro |
+
+## Si en el archivo sos viewer ("puede ver")
+
+Figma no deja correr plugins en un archivo donde sólo tenés permiso de lectura, y figbridge
+es un plugin. Lo único que lo habilita es Dev Mode, y eso pide un asiento pago (Dev o Full).
+
+Con cuenta gratis, lo que funciona es trabajar sobre una copia:
+
+1. En el archivo: menú del nombre del archivo → **Duplicar en borradores**.
+   Si no aparece la opción, el dueño bloqueó las copias y hay que pedirle acceso de edición.
+2. Abrí la copia y lanzá el plugin ahí. En la copia sos dueño y anda todo: leer, `lint`, `shot`, `exec`.
+3. La copia no se actualiza sola. Si cambia el original, duplicalo de nuevo. Y lo que edites en
+   la copia no vuelve al original: para eso hace falta permiso de edición.
+
+En el plan gratis los borradores son ilimitados; el límite de 3 archivos es para los proyectos
+del equipo. La REST API de Figma no es alternativa: con asiento de viewer permite unos pocos pedidos
+por mes.

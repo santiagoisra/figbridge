@@ -3,6 +3,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { APP_DIR, HOME_DIR, LOG_FILE, PID_FILE, IS_WIN, IS_MAC, ensureDirs } from './paths.mjs';
 
 const PORT = Number(process.env.FIGBRIDGE_PORT || 8787);
@@ -45,8 +46,30 @@ export function daemonRunning() {
   }
 }
 
+const sleep0 = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// macOS: when autostart is on, launchd owns the daemon (KeepAlive revives anything we kill).
+function macAgent() {
+  if (!IS_MAC) return null;
+  const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.figbridge.daemon.plist');
+  return fs.existsSync(plist) ? plist : null;
+}
+
+// The pid of whatever bridge is listening, wherever it was started from.
+export async function findDaemon() {
+  const pid = daemonRunning();
+  if (pid) return pid;
+  const s = await status();
+  return s.ok && s.pid ? s.pid : false;
+}
+
 export function startDaemon() {
   ensureDirs();
+  const agent = macAgent();
+  if (agent) {
+    spawnSync('launchctl', ['load', agent], { stdio: 'ignore' });
+    return 'launchd';
+  }
   const out = fs.openSync(LOG_FILE, 'a');
   const child = spawn(process.execPath, [path.join(APP_DIR, 'src', 'bridge.mjs')], {
     detached: true,
@@ -54,14 +77,31 @@ export function startDaemon() {
     windowsHide: true
   });
   child.unref();
-  fs.writeFileSync(PID_FILE, String(child.pid));
-  return child.pid;
+  return child.pid;              // the bridge writes its own pid file once it is listening
 }
 
-export function stopDaemon() {
-  const pid = daemonRunning();
+// Wait until the bridge answers on its HTTP port (it takes a moment to bind).
+export async function waitUp(ms = 5000) {
+  for (let t = 0; t < ms; t += 250) {
+    const s = await status();
+    if (s.ok) return s;
+    await sleep0(250);
+  }
+  return status();
+}
+
+export async function stopDaemon() {
+  const pid = await findDaemon();
   if (!pid) return false;
+  const agent = macAgent();
+  // unload first, or launchd brings it straight back. It loads again at next login or `fb up`.
+  if (agent) spawnSync('launchctl', ['unload', agent], { stdio: 'ignore' });
   try { process.kill(pid); } catch { /* already gone */ }
+  if (IS_WIN) spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore', windowsHide: true });
+  for (let i = 0; i < 20; i++) {            // wait until the port is really free
+    await sleep0(250);
+    if (!(await status()).ok) break;
+  }
   try { fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
   return pid;
 }
@@ -92,11 +132,12 @@ export async function ensureLive({ quiet = false, tries = 6 } = {}) {
   let s = await status();
   if (s.connected) return s;
 
-  if (!s.ok && !daemonRunning()) {
-    if (!quiet) console.error('bridge not running, starting it...');
-    startDaemon();
-    await sleep(1200);
-    s = await status();
+  if (!s.ok) {
+    if (!daemonRunning()) {
+      if (!quiet) console.error('bridge not running, starting it...');
+      startDaemon();
+    }
+    s = await waitUp();
   }
   if (s.connected) return s;
 
